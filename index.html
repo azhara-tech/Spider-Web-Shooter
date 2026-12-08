@@ -1,0 +1,191 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Web Slinger – MoonTinker</title>
+<style>
+  html,body{margin:0;height:100%;background:#0b0b10;overflow:hidden;font-family:system-ui,sans-serif;color:#e8e8f0}
+  canvas{position:fixed;inset:0;width:100%;height:100%}
+  .box{background:rgba(10,10,20,.78);border:1px solid rgba(255,255,255,.14);border-radius:12px}
+  #hud{position:fixed;top:12px;left:12px;padding:8px 12px;font-size:13px;line-height:1.55;max-width:80vw}
+  #dot{display:inline-block;width:9px;height:9px;border-radius:50%;background:#c0392b;margin-right:6px}
+  #dot.on{background:#2ecc71}
+  #hud button,#snd{background:#c0392b;color:#fff;border:0;border-radius:16px;padding:4px 10px;font-size:12px;cursor:pointer;margin-top:4px}
+  #snd{position:fixed;bottom:14px;right:14px;padding:8px 14px;font-size:13px;border-radius:20px}
+  #setup{position:fixed;inset:0;display:flex;align-items:center;justify-content:center;background:rgba(0,0,0,.6)}
+  #setup form{width:min(92vw,400px);padding:20px;display:flex;flex-direction:column;gap:10px}
+  #setup h2{margin:0 0 4px;font-size:18px}
+  #setup label{font-size:12px;opacity:.85;display:flex;flex-direction:column;gap:3px}
+  #setup input{background:#14141e;color:#fff;border:1px solid #444;border-radius:8px;padding:8px;font:13px monospace}
+  #setup .go{background:#c0392b;color:#fff;border:0;border-radius:10px;padding:10px;font-size:15px;cursor:pointer}
+  #setup small{opacity:.65;line-height:1.4}
+  #err{color:#ff8a80;font-size:12px;min-height:1em}
+</style>
+</head>
+<body>
+<canvas id="c"></canvas>
+<div id="hud" class="box">
+  <span id="dot"></span><span id="status">Not connected</span><br>
+  Last: <b id="last">–</b><br>
+  <span style="opacity:.6;font-size:11px">Topic: <span id="topic">–</span></span><br>
+  <button id="again">Change device token</button>
+</div>
+<button id="snd">🔊 Enable sound</button>
+
+<div id="setup"><form class="box" id="f">
+  <h2>🕸️ Connect to your board</h2>
+  <label>Device token (the same one as in main.py)<input id="dt" autocomplete="off" required></label>
+  <label style="flex-direction:row;align-items:center;gap:6px"><input type="checkbox" id="rem" style="width:auto"> Remember on this browser</label>
+  <div id="err"></div>
+  <button class="go" type="submit">Connect</button>
+  <small>Your token stays in this browser. Only a scrambled version of it is used to find your board on a free public MQTT broker, so nobody else gets your webs.</small>
+</form></div>
+
+<script src="https://cdn.jsdelivr.net/npm/mqtt@5.10.1/dist/mqtt.min.js"></script>
+<script>
+/* ============ CONFIG (optional URL override: ?broker=wss://broker.emqx.io:8084/mqtt) ============ */
+const BROKER = new URLSearchParams(location.search).get('broker') || 'wss://broker.hivemq.com:8884/mqtt';
+const $ = id => document.getElementById(id);
+
+/* ============ Topic from the device token (same recipe as slinger.py on the board) ============
+   webslinger/<first 16 hex of SHA-256(token trimmed + UPPER-CASE)>/flick */
+async function topicFor(token){
+  const d = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(token.trim().toUpperCase()));
+  const hex = Array.from(new Uint8Array(d)).map(b => b.toString(16).padStart(2,'0')).join('');
+  return 'webslinger/' + hex.slice(0,16) + '/flick';
+}
+
+/* ============ Public broker link ============ */
+const S = { token:'', topic:'', client:null, timer:null };
+function setStatus(ok,t){ $('dot').className = ok ? 'on' : ''; $('status').textContent = t; }
+
+function connect(){
+  clearTimeout(S.timer);
+  if (S.client){ const old=S.client; S.client=null; old.end(true); }
+  setStatus(false,'Connecting…');
+  const cl = mqtt.connect(BROKER, { clientId:'webslinger-page-'+Math.random().toString(16).slice(2,10),
+    clean:true, keepalive:30, protocolVersion:4, reconnectPeriod:0, connectTimeout:10000 });
+  S.client = cl;
+  cl.on('connect', () => { cl.subscribe(S.topic, {qos:0}); setStatus(true,'Connected – waiting for a flick'); });
+  cl.on('message', (t,buf) => handle(new TextDecoder().decode(buf)));
+  const lost = m => { if (S.client!==cl) return; setStatus(false,m); clearTimeout(S.timer); S.timer=setTimeout(connect,3000); };
+  cl.on('close', () => lost('Disconnected – retrying'));
+  cl.on('error', () => lost('Broker error – retrying'));
+}
+
+/* Board sends "flick,0.8": a flick with strength 0 to 1 */
+let lastFire = 0;
+function handle(txt){
+  $('last').textContent = txt.slice(0,24) || '–';
+  const t = txt.trim().toLowerCase();
+  if (!t.startsWith('flick')) return;
+  const p = parseFloat(t.split(',')[1]);
+  const now = performance.now(); if (now-lastFire < 300) return; lastFire = now;
+  triggerWeb(isNaN(p) ? 0.7 : Math.min(1, Math.max(0.2, p)));
+}
+
+/* ============ Setup form ============ */
+async function start(){
+  try { S.topic = await topicFor(S.token); }
+  catch(e){ $('err').textContent = 'This browser cannot hash the token (needs https)'; $('setup').style.display='flex'; return; }
+  $('topic').textContent = S.topic;
+  connect();
+}
+$('f').onsubmit = e => {
+  e.preventDefault();
+  S.token = $('dt').value.trim();
+  if (!S.token){ $('err').textContent = 'Enter your device token'; return; }
+  try { $('rem').checked ? localStorage.setItem('webslinger', S.token) : localStorage.removeItem('webslinger'); } catch(x){}
+  $('err').textContent = ''; enableSound(); $('setup').style.display = 'none'; start();
+};
+$('again').onclick = () => { $('setup').style.display = 'flex'; };
+try { const s = localStorage.getItem('webslinger');
+      if (s){ $('dt').value = s; $('rem').checked = true; S.token = s; $('setup').style.display='none'; start(); } } catch(e){}
+
+/* ============ Sound (generated "thwip") ============ */
+let actx=null;
+function enableSound(){ try{ actx=actx||new (window.AudioContext||window.webkitAudioContext)(); actx.resume(); $('snd').style.display='none'; }catch(e){} }
+$('snd').onclick = enableSound;
+function thwip(){
+  if(!actx) return; const t=actx.currentTime;
+  const buf=actx.createBuffer(1,actx.sampleRate*0.25,actx.sampleRate), ch=buf.getChannelData(0);
+  for(let i=0;i<ch.length;i++) ch[i]=(Math.random()*2-1)*(1-i/ch.length);
+  const n=actx.createBufferSource(); n.buffer=buf;
+  const f=actx.createBiquadFilter(); f.type='bandpass'; f.Q.value=4;
+  f.frequency.setValueAtTime(3500,t); f.frequency.exponentialRampToValueAtTime(500,t+0.2);
+  const g=actx.createGain(); g.gain.setValueAtTime(0.5,t); g.gain.exponentialRampToValueAtTime(0.001,t+0.25);
+  n.connect(f).connect(g).connect(actx.destination); n.start(t);
+  const o=actx.createOscillator(), og=actx.createGain(); o.type='triangle';
+  o.frequency.setValueAtTime(900,t+0.12); o.frequency.exponentialRampToValueAtTime(120,t+0.3);
+  og.gain.setValueAtTime(0.0001,t+0.12); og.gain.exponentialRampToValueAtTime(0.35,t+0.14); og.gain.exponentialRampToValueAtTime(0.001,t+0.3);
+  o.connect(og).connect(actx.destination); o.start(t+0.12); o.stop(t+0.32);
+}
+
+/* ============ Wall + webs ============ */
+const cv=$('c'), cx=cv.getContext('2d');
+let W,H,wall,webs=[];
+function resize(){
+  const r=devicePixelRatio||1; W=innerWidth; H=innerHeight;
+  cv.width=W*r; cv.height=H*r; cx.setTransform(r,0,0,r,0,0);
+  wall=document.createElement('canvas'); wall.width=W; wall.height=H; const w=wall.getContext('2d');
+  w.fillStyle='#1a1316'; w.fillRect(0,0,W,H);
+  const bh=Math.max(34,H/16), bw=bh*2.4;
+  for(let y=0,row=0;y<H;y+=bh,row++) for(let x=-(row%2)*bw/2;x<W;x+=bw){
+    const s=18+Math.random()*16; w.fillStyle=`rgb(${s+30},${s+8},${s+8})`; w.fillRect(x+2,y+2,bw-4,bh-4);
+  }
+  const v=w.createRadialGradient(W/2,H/2,H*.2,W/2,H/2,H*.9);
+  v.addColorStop(0,'rgba(0,0,0,0)'); v.addColorStop(1,'rgba(0,0,0,.75)');
+  w.fillStyle=v; w.fillRect(0,0,W,H);
+}
+addEventListener('resize',resize); resize();
+
+const SHOT=0.18, GROW=0.6, LIFE=11, FADE=3;
+function triggerWeb(power){
+  thwip();
+  const tx=W*(0.12+Math.random()*0.76), ty=H*(0.12+Math.random()*0.7);
+  const ox=Math.random()<.5 ? -20 : W+20, oy=H*(0.5+Math.random()*0.5);
+  const n=8+Math.floor(Math.random()*5), r=Math.min(W,H)*(0.1+0.14*power+Math.random()*0.06);
+  const spokes=[], a0=Math.random()*6.28;
+  for(let i=0;i<n;i++) spokes.push({a:a0+i*6.28/n+(Math.random()-.5)*.25, l:r*(0.75+Math.random()*0.35)});
+  webs.push({tx,ty,ox,oy,spokes,rings:5+Math.floor(Math.random()*3),t0:performance.now()/1000});
+  if(webs.length>14) webs.shift();
+}
+function drawWeb(w,now){
+  const age=now-w.t0; let alpha=1;
+  if(age>LIFE) alpha=Math.max(0,1-(age-LIFE)/FADE); if(alpha<=0) return false;
+  cx.globalAlpha=alpha; cx.strokeStyle='rgba(245,245,250,.92)'; cx.lineCap='round';
+  const sp=Math.min(1,age/SHOT), ex=w.ox+(w.tx-w.ox)*sp, ey=w.oy+(w.ty-w.oy)*sp;
+  cx.lineWidth=2; cx.shadowColor='#fff'; cx.shadowBlur=6;
+  cx.beginPath(); cx.moveTo(w.ox,w.oy); cx.lineTo(ex,ey); cx.stroke();
+  if(age>SHOT){
+    const p=Math.min(1,(age-SHOT)/GROW), e=1-Math.pow(1-p,3);
+    cx.lineWidth=1.4;
+    w.spokes.forEach(s=>{ cx.beginPath(); cx.moveTo(w.tx,w.ty);
+      cx.lineTo(w.tx+Math.cos(s.a)*s.l*e, w.ty+Math.sin(s.a)*s.l*e); cx.stroke(); });
+    cx.lineWidth=.9;
+    for(let k=1;k<=w.rings;k++){
+      const f=k/w.rings; let prev=null; cx.beginPath();
+      w.spokes.forEach(s=>{
+        const rr=s.l*f*e, x=w.tx+Math.cos(s.a)*rr, y=w.ty+Math.sin(s.a)*rr;
+        if(prev){ const m=(s.a+prev.a)/2, mr=(rr+prev.rr)/2*0.88;
+          cx.quadraticCurveTo(w.tx+Math.cos(m)*mr, w.ty+Math.sin(m)*mr, x, y); }
+        else cx.moveTo(x,y);
+        prev={a:s.a,rr};
+      });
+      const s0=w.spokes[0], rr0=s0.l*f*e, m=(prev.a+s0.a+6.28)/2, mr=(prev.rr+rr0)/2*0.88;
+      cx.quadraticCurveTo(w.tx+Math.cos(m)*mr, w.ty+Math.sin(m)*mr, w.tx+Math.cos(s0.a)*rr0, w.ty+Math.sin(s0.a)*rr0);
+      cx.stroke();
+    }
+    if(age<SHOT+0.25){ cx.shadowBlur=0; cx.globalAlpha=alpha*(1-(age-SHOT)/0.25)*.5;
+      cx.fillStyle='#fff'; cx.beginPath(); cx.arc(w.tx,w.ty,12+age*40,0,6.28); cx.fill(); }
+  }
+  cx.shadowBlur=0; cx.globalAlpha=1; return true;
+}
+(function frame(){
+  cx.drawImage(wall,0,0); const now=performance.now()/1000;
+  webs=webs.filter(w=>drawWeb(w,now)); requestAnimationFrame(frame);
+})();
+</script>
+</body>
+</html>
